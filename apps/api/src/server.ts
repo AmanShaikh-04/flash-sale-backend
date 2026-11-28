@@ -2,18 +2,33 @@ import Fastify from 'fastify';
 import { redis, reserve, release, confirm } from './redis';
 import { fakePayment } from './payment';
 import { createSqsQueue } from '@flash/shared';
+import { waitingRoomOn, join, isAdmitted } from './waitingroom';
 
 const queuePromise = createSqsQueue();
 
 const app = Fastify();
 
+// Waiting room: take a ticket, then poll until admitted.
+app.post('/queue/join', async () => ({ ticket: await join() }));
+
+app.get('/queue/status', async (req) => {
+  const { ticket } = req.query as { ticket?: string };
+  return { admitted: await isAdmitted(Number(ticket)) };
+});
+
 app.post('/buy', async (req, reply) => {
-  const { userId, idempotencyKey } = (req.body ?? {}) as {
+  const { userId, idempotencyKey, ticket } = (req.body ?? {}) as {
     userId?: string;
     idempotencyKey?: string;
+    ticket?: number;
   };
   if (!userId || !idempotencyKey) {
     return reply.code(400).send({ error: 'userId and idempotencyKey required' });
+  }
+
+  // Gate: only admitted tickets may buy (skipped when WAITING_ROOM is not "on").
+  if (waitingRoomOn && !(await isAdmitted(Number(ticket)))) {
+    return reply.code(403).send({ status: 'not_admitted' });
   }
 
   const result = await reserve(idempotencyKey);
@@ -26,7 +41,7 @@ app.post('/buy', async (req, reply) => {
     return reply.code(402).send({ status: 'payment_failed' });
   }
 
-    const confirmed = await confirm(idempotencyKey);
+  const confirmed = await confirm(idempotencyKey);
   if (!confirmed) return reply.code(410).send({ status: 'reservation_expired' });
 
   const queue = await queuePromise;
