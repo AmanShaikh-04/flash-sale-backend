@@ -1,13 +1,14 @@
 # Flash-Sale Backend: Project Overview
 
-Last updated: 22 Nov 2026
+Last updated: 28 Nov 2026
 
 ## Progress
-- Phase 0 (prep): done, except the pending EC2 vCPU quota approval.
+- Phase 0 (prep): done. The applied EC2 vCPU quota is 8 (the request for 32 was denied twice).
 - Phase 1 (core app, local): **done**. 50,000 requests, exactly 10,000 confirmed orders, no overselling, no duplicates, queue and DLQ empty. See `docs/decisions.md` for the numbers.
 - Phase 2 (containers and CI/CD): **done**. Dockerfile, GitHub Actions (check, smoke, publish), images on GHCR.
 - Phase 3 (local Kubernetes): **done**. Helm chart on kind, HPA scaled the api from 2 to 6 pods under load, Argo CD deploys from `main`, `verify.ts` passed on the cluster.
-- Next: Phase 4 (Terraform and the AWS smoke test). Full plan in `docs/flash-sale-roadmap.md`.
+- Phase 4 (Terraform and the AWS smoke test): **done**. EKS, RDS, SQS, ECR and an ALB built with Terraform plus two Helm add-ons. k6 on its own node: 100,000 requests, 0 failed, exactly 10,000 confirmed orders, no duplicates. Everything destroyed afterwards. Measured cost about $0.48/hour. See `docs/decisions.md` (Phase 4 results and lessons) and `docs/aws-runbook.md`.
+- Next: Phase 5 (edge, security and payments). Full plan in `docs/flash-sale-roadmap.md`.
 
 ## 1. Goal
 
@@ -38,6 +39,13 @@ Prove that a flash-sale backend (ticket / sneaker drop) can handle **1 million r
 | **Run Redis in the cluster** | Free hosted Redis tiers are too small for the load test (see section 5) |
 | **Fake payment service for now** | 50-150 ms delay, about 80% success. Razorpay test mode is a later KEEP item |
 | **Local Compose runs infra only** | Redis, Postgres and ElasticMQ in Compose. API and worker run on the host until Phase 2 |
+| **Fixed node groups, `c7i-flex.large`** | The Free plan rejects `c5.large`. Flex nodes are free-tier eligible, 2 vCPU and 4 GB. Karpenter was not needed |
+| **Separate tainted `loadgen` node for k6** | The load generator runs inside AWS and never competes with the app |
+| **EKS Pod Identity for AWS permissions** | No OIDC setup. The app role can only touch the two queues |
+| **ALB through the AWS Load Balancer Controller (Ingress)** | The standard way on EKS. Terraform holds only its IAM role |
+| **`aws login --profile flashsale`, no access keys** | Short-lived credentials. The default CLI profile on the laptop is a different account |
+| **Terraform state locking in S3 (`use_lockfile`)** | No DynamoDB table needed |
+| **Destroy the same day** | The idle stack costs about $0.48/hour, and leaving it up for 3.8 days cost $43 |
 
 ## 3. Services
 
@@ -57,15 +65,15 @@ CORE = the test fails or means nothing without it. KEEP = build it, but skip it 
 - KEEP: Route 53 and ACM (fallback: use the ALB's own URL)
 
 ### Data
-- CORE: Redis (atomic stock counter plus reservation TTL), run in-cluster *(built locally)*
-- CORE: PostgreSQL / RDS (confirmed orders) *(built locally)*
+- CORE: Redis (atomic stock counter plus reservation TTL), run in-cluster *(built locally and on AWS)*
+- CORE: PostgreSQL / RDS (confirmed orders) *(built locally and on AWS)*
 - KEEP: PgBouncer / RDS Proxy (fallback: app-side pool)
 - KEEP: OpenSearch (not on the buy path, fully skippable)
 - KEEP: S3 (not needed for the test, apart from the Terraform state bucket)
 
 ### Async processing
-- CORE: SQS (task queue) *(built locally with ElasticMQ)*
-- CORE: Dead-letter queue *(built locally)*
+- CORE: SQS (task queue) *(built locally with ElasticMQ, and on AWS)*
+- CORE: Dead-letter queue *(built locally and on AWS)*
 - KEEP: Kafka / MSK (fallback: SQS only; needs the Paid plan)
 - OPTIONAL: RabbitMQ experiment after the 1M proof
 
@@ -152,20 +160,37 @@ Per-request charges are tiny, and the hourly cost of services existing is what m
 
 A 48-hour window is about $50, and the 1M-request test itself adds only a few dollars. That fits the $200 budget with room for retries.
 
+### Measured in Phase 4 (from the real bill)
+These replace the estimates above for the pieces they cover. Three `c7i-flex.large` nodes (2 app, 1 load generator) and one NAT gateway, in ap-south-1:
+
+| Item | Per hour | Per day |
+|---|---|---|
+| 3 nodes | $0.254 | $6.10 |
+| EKS control plane | $0.100 | $2.40 |
+| NAT gateway, disks, data | $0.064 | $1.53 |
+| RDS `db.t4g.micro` | $0.025 | $0.59 |
+| ALB | $0.024 | $0.57 |
+| Public IPv4 addresses, KMS | $0.016 | $0.39 |
+| **Total** | **$0.48** | **$11.60** |
+
+The estimate of about $0.5/hour (without MSK and OpenSearch) was right. The stack was left running from 24 to 28 Nov and cost $43.04 in November. A 3-hour session costs about $1.50. MSK, OpenSearch, WAF and CloudFront are still estimates.
+
 ### AWS account rules
 - The Free plan closes at 6 months or when credits run out. Joining AWS Organizations upgrades the account to Paid permanently, and credits then expire immediately, so do not do this.
 - Credits expire 19 May 2027 (AWS's own FAQ gives both 6 and 12 months, so plan for the earlier).
 - MSK is listed as a Paid-plan service. Upgrading through **Billing -> Upgrade plan** is safe because remaining credits carry over to future bills.
 - On the Paid plan there is no automatic stop when credits run out, so keep the budget alert active.
 - A $50 monthly cost budget alert is already set up.
-- **EC2 vCPU quota:** the default in ap-south-1 is 5 vCPUs. A request for 32 has been submitted (pending). If it is denied or stalls, upgrade to Paid and request again.
+- **EC2 vCPU quota:** the default in ap-south-1 is 5 vCPUs and the applied quota is now 8. The request for 32 was denied twice (AWS wants the current capacity used first and a new request after a billing cycle).
+- **Free plan instance types:** only free-tier-eligible types launch (`c5.large` failed, `c7i-flex.large` works). Check with `aws ec2 describe-instance-types --filters Name=free-tier-eligible,Values=true`.
+- **Use the right account:** this project is account 474874559122. Set `AWS_PROFILE=flashsale` in every terminal and check the account ID first.
 
 ## 7. Build and run plan
 
 1. **Local first:** core on Docker Compose infra (Redis, Postgres, SQS emulator) with the app and worker on the host. Cost: $0. **Done.**
 2. **Containers and CI/CD:** Dockerfiles, GitHub Actions, GHCR. Cost: $0. **Done.**
 3. **Local Kubernetes:** Kubernetes, Helm and Argo CD on a local kind cluster. Cost: $0. **Done.**
-4. **AWS smoke test:** bring the stack up with Terraform for a couple of hours, run 50-100k requests, fix problems, then destroy.
+4. **AWS smoke test:** bring the stack up with Terraform for a couple of hours, run 50-100k requests, fix problems, then destroy. **Done** (28 Nov 2026).
 5. **Edge, security and payments:** add WAF, CloudFront, queue and payments as time allows.
 6. **Observability:** Prometheus, Grafana, and the optional tracing, logging and alerting tools.
 7. **Final run:** bring the stack up again, run k6 at 1M requests, prove no overselling, capture dashboards, then `terraform destroy`.
@@ -173,22 +198,26 @@ A 48-hour window is about $50, and the 1M-request test itself adds only a few do
 
 ## 8. Checklist before the final run
 
-- AWS budget alert set ($50, done).
+- AWS budget alerts: $50 monthly (done) and a daily $5 alert (to do).
 - Allowlist the k6 load generator in WAF. A single IP sending 1M requests looks like an attack.
-- Run k6 from inside AWS, on separate nodes or instances.
-- Check service quotas (API Gateway throttling, EC2 vCPU limits for node scale-up).
+- Run k6 from inside AWS, on a separate tainted node (done in Phase 4, the `loadgen` node).
+- Check service quotas (API Gateway throttling, EC2 vCPU limits: 8 now, and decide the node count for 1M).
 - Run Redis in the cluster, not on a free hosted tier.
-- After `terraform destroy`, confirm no NAT gateway, load balancer, EBS volume or MSK cluster is left, then delete the Terraform state bucket.
+- Fix the carried-forward gaps first: crash between `confirm()` and `queue.publish()`, `verify.ts` polling, HPA minimum replicas, worker throughput.
+- Install each Helm add-on once (metrics-server, load balancer controller). Do not re-run `helm upgrade` on the controller.
+- Copy the CI-built images into ECR at the start of the session (a destroy deletes the repos).
+- **Teardown order:** `helm uninstall flash-sale`, wait until the ALB is gone, then `terraform destroy`. Then run the leftovers checks in `docs/aws-runbook.md` (cluster, instances, NAT gateways, load balancers, RDS, Elastic IPs, volumes). Delete the Terraform state bucket only at the very end.
+- Save the evidence before destroying: k6 output, `verify.ts` output, dashboards.
 
 ## 9. Not verified
 
 - Pricing for ACM, Route 53, CloudFront, S3, ECR, SQS, RDS Proxy and CloudWatch was not checked. These are usually small, but check before relying on that.
-- Mumbai (ap-south-1) prices were not checked. The rates above are US East.
+- Measured in Phase 4: nodes, EKS, NAT, RDS and ALB in Mumbai (see section 6). WAF, CloudFront, MSK and OpenSearch costs are still estimates.
 - Whether Razorpay test mode is free was not confirmed.
-- The about-5-worker-node count is an assumption.
-- The EC2 vCPU quota increase (5 to 32) is pending.
-- Prices are from third-party summaries of AWS pricing pages and may differ slightly from the live pages.
-- Local results (about 4,170 requests/s on one laptop, with k6 and the app on the same machine) do not predict AWS throughput. Pod count, Redis and DB limits must be measured in Phases 4 and 7.
+- How many nodes the 1M run needs is not decided. Phase 4 used 3 nodes (6 of the 8 allowed vCPUs).
+- Prices for the estimated items come from third-party summaries and may differ from the live pages.
+- AWS throughput so far: about 8,170 requests/s with 2 api pods (100k run, 10-second bursts). The HPA did not scale during the burst, and the api CPU was at 133% of its request. A 1M run will depend on pod count, Redis and DB limits, to be measured in Phase 7.
+- Credits left (about $157) are an estimate: confirm in Billing -> Credits.
 
 ## 10. Sources
 

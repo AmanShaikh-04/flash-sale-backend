@@ -1,10 +1,10 @@
 # Flash-Sale Ticket / Sneaker Drop: Final Service List
 
-Last updated: 22 Nov 2026
+Last updated: 28 Nov 2026
 
 **Language:** Node.js (TypeScript) | **Region:** ap-south-1 (Mumbai) | **Starting stock:** N = 10,000
 
-## Build status (22 Nov 2026)
+## Build status (28 Nov 2026)
 
 **Built and verified locally (Phase 1):** Redis (atomic Lua stock, reservations, idempotency), PostgreSQL (orders), SQS API via ElasticMQ, dead-letter queue, idempotency keys, fake payment service, worker, k6 load test, verification script. Docker Compose runs Redis, Postgres and ElasticMQ.
 
@@ -12,38 +12,40 @@ Last updated: 22 Nov 2026
 
 **Built and verified (Phase 3):** Kubernetes on kind, a Helm chart (api, worker, Redis, Postgres, ElasticMQ, HPA, Secret), metrics-server, Argo CD deploying from `main`.
 
-**Next (Phase 4):** Terraform, EKS, RDS, SQS, ECR and the AWS smoke test.
+**Built and verified (Phase 4, on AWS):** Terraform (S3 state, VPC, IAM with Pod Identity, EKS 1.36 with `app` and `loadgen` node groups, ECR, RDS PostgreSQL 16, SQS + DLQ), ALB through the AWS Load Balancer Controller, the same Helm chart on EKS (`values-aws.yaml`), k6 running on its own node inside AWS. 100,000 requests: exactly 10,000 confirmed orders, 0 failed requests, no duplicates. Everything was destroyed afterwards.
 
-**Not started:** everything else (Terraform, AWS services, edge layers, observability).
+**Next (Phase 5):** edge, security and payments (waiting room, PgBouncer / RDS Proxy, WAF, Razorpay test mode, and so on).
+
+**Not started:** edge layers, observability dashboards, final 1M run.
 
 ## Foundation
-- Terraform CLI with an S3 backend (IaC, no HCP Terraform)
+- Terraform CLI with an S3 backend (IaC, no HCP Terraform) *(built on AWS)*
 - Docker (packaging)
-- Kubernetes with HPA (pod autoscaling)
-- Karpenter / Cluster Autoscaler (node autoscaling)
-- VPC (private networking)
-- IAM (least-privilege access)
-- Secrets Manager (credentials)
+- Kubernetes with HPA (pod autoscaling) *(built on kind and EKS; on EKS the HPA reacted only after short bursts)*
+- Karpenter / Cluster Autoscaler (node autoscaling) *(not used: fixed node groups)*
+- VPC (private networking) *(built on AWS)*
+- IAM (least-privilege access) *(built on AWS: Pod Identity roles for the app and the load balancer controller)*
+- Secrets Manager (credentials) *(not used: Kubernetes Secret, database URL passed from Terraform output)*
 
 ## Edge & Traffic
 - Route 53 (DNS)
 - CloudFront (CDN)
 - WAF (bot and attack protection)
-- ALB (load balancer)
+- ALB (load balancer) *(built on AWS, created by the AWS Load Balancer Controller from an Ingress)*
 - API Gateway (rate limiting)
 - ACM (HTTPS certificates)
 - Waiting room / virtual queue (fair entry, built on Redis)
 
 ## Data
-- Redis (atomic stock counter + reservation TTL, runs in-cluster) *(built locally)*
-- PostgreSQL / RDS (confirmed orders) *(built locally)*
+- Redis (atomic stock counter + reservation TTL, runs in-cluster) *(built locally and on AWS)*
+- PostgreSQL / RDS (confirmed orders) *(built locally and on AWS: db.t4g.micro, PostgreSQL 16)*
 - PgBouncer / RDS Proxy (connection pooling)
 - OpenSearch (typo-tolerant catalog search)
-- S3 (product images, and the Terraform state bucket)
+- S3 (product images, and the Terraform state bucket) *(state bucket built)*
 
 ## Async Processing
-- **SQS** (task queue, chosen first; ElasticMQ locally) *(built locally)*
-- Dead-letter queue (failed messages) *(built locally)*
+- **SQS** (task queue, chosen first; ElasticMQ locally) *(built locally and on AWS)*
+- Dead-letter queue (failed messages) *(built locally and on AWS)*
 - Kafka / MSK (events, analytics, optional)
 - RabbitMQ (later experiment after the 1M proof, behind the same queue interface)
 
@@ -54,9 +56,9 @@ Last updated: 22 Nov 2026
 
 ## Delivery
 - CI/CD (GitHub Actions, public repo)
-- ECR (image registry)
-- Helm (K8s packaging)
-- Argo CD (GitOps deploys)
+- ECR (image registry) *(built on AWS; deleted by every `terraform destroy`)*
+- Helm (K8s packaging) *(built; AWS overrides in `values-aws.yaml`)*
+- Argo CD (GitOps deploys) *(built on kind; not yet on EKS)*
 
 ## Observability
 - OpenTelemetry (instrumentation)
@@ -67,8 +69,9 @@ Last updated: 22 Nov 2026
 - Alertmanager (alerts)
 
 ## Testing
-- k6 (load test) *(built locally)*
-- `seed.ts` and `verify.ts` (reset and check the success metric) *(built locally)*
+- k6 (load test) *(built locally; on AWS it runs as a Job on a dedicated tainted node)*
+- `seed.ts` and `verify.ts` (reset and check the success metric) *(built locally; on AWS they run inside the cluster with `kubectl exec`)*
+- `migrate.ts` (applies `db/schema.sql` to RDS) *(built)*
 
 > SES (emails) was removed. There are no real users, so no emails are needed.
 
@@ -85,7 +88,7 @@ Last updated: 22 Nov 2026
 1. Core locally with Docker Compose (app, Redis, Postgres, SQS emulator) **(done)**
 2. Docker images and CI/CD **(done)**
 3. Kubernetes + Helm + Argo CD **(done)**
-4. Terraform + cloud services
+4. Terraform + cloud services **(done)**
 5. Edge, security and payments
 6. Observability
 7. k6 load test to prove no overselling

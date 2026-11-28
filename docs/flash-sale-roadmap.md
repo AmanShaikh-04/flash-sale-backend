@@ -1,6 +1,6 @@
 # Flash-Sale Backend: Phased Roadmap
 
-Last updated: 22 Nov 2026
+Last updated: 28 Nov 2026
 
 **Goal:** prove the backend handles **1 million requests with no overselling**.
 **Rule of thumb:** finish each phase's exit criteria before starting the next. CORE items are mandatory. KEEP items are built if time allows, otherwise use the fallback.
@@ -11,19 +11,19 @@ Last updated: 22 Nov 2026
 
 | Phase | Name | Where | AWS cost | Main outcome | Status |
 |---|---|---|---|---|---|
-| 0 | Prep and decisions | Laptop + AWS console | $0 | Accounts, budget alert, quota check | Done (quota approval pending) |
+| 0 | Prep and decisions | Laptop + AWS console | $0 | Accounts, budget alert, quota check | Done (applied vCPU quota is 8) |
 | 1 | Core app, local | Docker Compose (infra) + host | $0 | `/buy` works with zero oversell locally | **Done** |
 | 2 | CI/CD and images | GitHub Actions | $0 | Every push builds and tests images | **Done** |
 | 3 | Kubernetes, local | kind | $0 | Helm, HPA and Argo CD working | **Done** |
-| 4 | Terraform + AWS smoke test | AWS (hours) | Low | 50-100k requests pass, then destroy | **Next** |
-| 5 | Edge, security, payments | AWS | Low | Full request path hardened | Not started |
+| 4 | Terraform + AWS smoke test | AWS (hours) | Low (measured about $0.48/hour) | 50-100k requests pass, then destroy | **Done** |
+| 5 | Edge, security, payments | AWS | Low | Full request path hardened | **Next** |
 | 6 | Observability | Local + AWS | Low | Dashboards ready for evidence | Not started |
 | 7 | Dress rehearsal and pre-flight | AWS | Moderate | Final-run checklist all green | Not started |
 | 8 | Final run, evidence, teardown | AWS | About $50 | 1M requests, proof captured, all destroyed | Not started |
 
 ---
 
-## Phase 0: Prep and decisions (DONE, one item pending)
+## Phase 0: Prep and decisions (DONE)
 
 **Objective:** remove blockers before writing code.
 
@@ -32,12 +32,12 @@ Last updated: 22 Nov 2026
 - [x] Create a public GitHub repo: `AmanShaikh-04/flash-sale-backend`.
 - [x] Decide the queue: **SQS** (RabbitMQ later as an experiment, see Phase 10).
 - [x] Decide the Terraform backend: **S3 backend** (no HCP Terraform).
-- [x] Look up service quotas: EC2 On-Demand Standard vCPUs was 5, **requested 32** (pending). If denied, upgrade to Paid and re-request. API Gateway throttling still to check.
+- [x] Look up service quotas: EC2 On-Demand Standard vCPUs was 5. The request for 32 was **denied twice** (AWS: use the current capacity first, ask again after a billing cycle), but the **applied quota is now 8 vCPUs** in ap-south-1. API Gateway throttling still to check.
 - [x] Define the **success metric**: N = 10,000, so confirmed orders must equal 10,000 exactly, and stock must never go below 0.
 - [x] Commit `docs/decisions.md` and these docs to the repo.
-- [ ] Confirm the vCPU quota increase is approved. (Needed before Phase 4.)
+- [x] vCPU quota confirmed: 8 vCPUs (3 nodes x 2 vCPUs = 6 used in Phase 4). Check with `aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A`.
 
-**Exit criteria:** budget alert active, repo created, decisions written down, quota increase approved or Paid-plan fallback done.
+**Exit criteria (met):** budget alert active, repo created, decisions written down, enough vCPU quota for the test (8).
 
 ---
 
@@ -104,24 +104,44 @@ Run 3: 0% failed requests, about 4,170 requests/s, p95 about 161 ms, 2,556 faile
 
 ---
 
-## Phase 4: Terraform and the AWS smoke test
+## Phase 4: Terraform and the AWS smoke test (DONE)
 
 **Objective:** get the stack running on AWS and find problems cheaply.
 
-- [ ] Terraform S3 state bucket (create once, enable versioning, keep it across destroys)
-- [ ] Terraform (CORE): VPC (private networking), IAM (least privilege), EKS, node group, ECR, RDS, SQS + DLQ
-- [ ] ALB (CORE) in front of the backend pods
-- [ ] Fixed node group sized for the test (the Karpenter fallback). Needs the vCPU quota increase.
-- [ ] Redis in-cluster, not on a free hosted tier
-- [ ] Deploy via CI or Argo CD
-- [ ] Run **k6 from inside AWS**, on separate nodes or instances, at **50-100k requests**
-- [ ] Run the verification script, fix bottlenecks, then **`terraform destroy`**
-- [ ] Confirm nothing is left behind (NAT gateway, load balancer, EBS volumes)
+- [x] Terraform S3 state bucket `flash-sale-tfstate-474874559122` (created by hand, versioning on, public access blocked, S3-native locking, kept across destroys)
+- [x] Terraform (CORE): VPC (2 AZs, one NAT gateway), IAM (EKS Pod Identity roles, least privilege), EKS 1.36, node groups, ECR, RDS, SQS + DLQ
+- [x] ALB (CORE): created by the AWS Load Balancer Controller from an Ingress (not by Terraform)
+- [x] Fixed node groups (the Karpenter fallback): 2 `app` nodes + 1 tainted `loadgen` node, all `c7i-flex.large`
+- [x] Redis in-cluster
+- [x] Deploy: **manual `helm upgrade --install` from the laptop** with `values-aws.yaml`. CI-to-ECR and Argo CD on EKS were not done (see Carried forward)
+- [x] k6 from inside AWS, on the separate `loadgen` node, through the ALB: 1k, 50k and 100k requests
+- [x] `verify.ts` run in-cluster after every run: all 7 checks passed (see below for the one early read)
+- [x] `helm uninstall`, then `terraform destroy` (80 resources destroyed)
+- [x] Confirmed nothing left behind: no cluster, instances, NAT gateway, load balancer, RDS, Elastic IPs or volumes (checked with direct list commands)
 
-**Exit criteria:** smoke test passes with no overselling, the stack comes up and tears down cleanly from Terraform alone, and measured cost matches expectations (about $1/hour with everything running; Mumbai may be slightly higher).
+**Results:** details in `docs/decisions.md` under "Phase 4 results" and in `phase4-aws-smoke-results.md`.
 
-> Tip: keep sessions short. Bring it up, test for a couple of hours, and destroy.
-> Note: `verify.ts` and `seed.ts` currently use localhost endpoints and the ElasticMQ queue URL. They need environment variables for the AWS endpoints (Redis, RDS, SQS) before this phase.
+| Run | Requests | Stock | Confirmed | Failed requests | Requests/s | p95 |
+|---|---|---|---|---|---|---|
+| 1 | 1,000 | 100 | 100 | 0 | about 1,650 | 146 ms |
+| 2 | 50,000 | 10,000 | 10,000 | 0 | about 5,260 | 143 ms |
+| 3 | 100,000 | 10,000 | 10,000 | 0 | about 8,170 | 144 ms |
+
+**Exit criteria (met):** the smoke test passed with no overselling, the stack came up and went down from Terraform plus two Helm installs, and the measured cost was about $0.48/hour with everything running (EKS $0.10, three nodes $0.25, NAT and disks $0.06, RDS $0.02, ALB $0.02, public IPs and KMS $0.02).
+
+**What went wrong (and is now in the runbook):** the stack was left running for about 3.8 days (24-27 Nov) after testing and cost **$43.04**. It was torn down on 28 Nov. Rule from now on: **destroy the same day**, and set a daily budget alert.
+
+**Carried forward (do before or during Phase 7):**
+- Crash between `confirm()` and `queue.publish()` still has no fix (can break `orders == N`).
+- `verify.ts` reads the queue once. SQS counters lag, so a read right after a burst can show a false "queue not drained" (100k run: depth 532, then 0). Make it poll.
+- The HPA saw 120-133% CPU but scaled only after the 10-13 second bursts ended (2 pods took all the load). Raise `minReplicas` before the final run, or make the run longer than the scale-up delay.
+- One worker pod, deleting SQS messages one by one. Measure worker throughput and consider more replicas.
+- Metrics-server and the load balancer controller are installed by hand. Script them or manage them with Terraform.
+- Images: `terraform destroy` also deletes the ECR repos, so images must be pushed again each session. Plan CI to ECR (GitHub OIDC), or keep ECR outside the destroy cycle.
+- Argo CD on EKS and a second Prometheus/Grafana install are not done.
+
+> Tip: keep sessions short. Bring it up, test for a couple of hours, and destroy. Use `docs/aws-runbook.md`.
+> The tested order for teardown is: `helm uninstall flash-sale`, wait for the ALB to disappear, then `terraform destroy`.
 
 ---
 
@@ -169,6 +189,7 @@ Run 3: 0% failed requests, about 4,170 requests/s, p95 about 161 ms, 2,556 faile
 **Objective:** make the final run boring.
 
 - [ ] Bring up the **full** stack on AWS and run a larger test (for example 200-300k requests) to find the next bottleneck
+- [ ] Fix the Phase 4 carried-forward items (publish gap, `verify.ts` polling, HPA minimum replicas, worker throughput)
 - [ ] Tune: HPA thresholds, node count, DB pool, Redis connection limits
 - [ ] Pre-flight checklist:
   - [ ] AWS budget alert set ($50)
@@ -249,9 +270,9 @@ The project is done when a 1M-request k6 run from inside AWS produces **exactly 
 ## Open items to verify
 
 - Pricing for ACM, Route 53, CloudFront, S3, ECR, SQS, RDS Proxy and CloudWatch has not been checked.
-- Mumbai (ap-south-1) prices have not been checked. The estimates are US East rates and Mumbai may be slightly higher.
+- Measured in Phase 4 (from the bill): EKS $0.10/hour, `c7i-flex.large` about $0.085/hour per node, NAT gateway plus disks about $0.064/hour, RDS about $0.025/hour, ALB about $0.024/hour, public IPv4 addresses and KMS about $0.016/hour. Total about $0.48/hour. WAF, CloudFront, MSK and OpenSearch costs are still estimates.
 - Whether Razorpay test mode is free has not been confirmed.
-- The about-5-worker-node count is an assumption.
-- AWS prices came from third-party summaries and may differ slightly from the live pages.
-- The EC2 vCPU quota increase (5 to 32) is pending approval.
-- Local throughput (about 4,170 requests/s on one laptop) says nothing yet about AWS. The 1M run depends on pod count, Redis and DB limits, to be measured in Phases 4 and 7.
+- The node count for the 1M run is not decided. Phase 4 used 2 app nodes + 1 loadgen node (6 of the 8 allowed vCPUs).
+- Local and AWS throughput so far: about 4,170 requests/s (laptop), about 8,170 requests/s (2 api pods on EKS, 100k run). Both are well short of any 1M claim. At the measured AWS rate, 1M requests would take about 2 minutes if the rate holds, which is untested. Api CPU (133% of request) and Redis are the likely limits.
+- A daily AWS budget alert ($5/day) is recommended but not confirmed as set. The $50 monthly alert exists.
+- Credits left (estimated): about $157 after $43.04 spent in November. Confirm in Billing -> Credits.
