@@ -3,10 +3,14 @@ import { redis, reserve, release, confirm } from './redis';
 import { fakePayment } from './payment';
 import { createSqsQueue } from '@flash/shared';
 import { waitingRoomOn, join, isAdmitted, admit } from './waitingroom';
+import { paymentMode, createPaymentOrder, webhookRoutes } from './webhooks';
 
 const queuePromise = createSqsQueue();
 
 const app = Fastify();
+
+// Payment webhooks (own plugin, because it needs the raw request body).
+app.register(webhookRoutes, { getQueue: () => queuePromise });
 
 // Waiting room: take a ticket (a signed token), then poll until admitted.
 app.post('/queue/join', async () => ({ token: await join() }));
@@ -34,6 +38,12 @@ app.post('/buy', async (req, reply) => {
   const result = await reserve(idempotencyKey);
   if (result === 'SOLD_OUT') return reply.code(409).send({ status: 'sold_out' });
   if (result === 'ALREADY') return reply.code(200).send({ status: 'already' });
+
+  // Webhook mode: hand back a payment order. The signed webhook confirms the order later.
+  if (paymentMode === 'webhook') {
+    const orderId = await createPaymentOrder(userId, idempotencyKey);
+    return reply.code(202).send({ status: 'payment_pending', orderId });
+  }
 
   const paid = await fakePayment();
   if (!paid) {
