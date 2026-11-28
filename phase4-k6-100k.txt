@@ -1,0 +1,85 @@
+﻿
+         /\      Grafana   /ΓÇ╛ΓÇ╛/  
+    /\  /  \     |\  __   /  /   
+   /  \/    \    | |/ /  /   ΓÇ╛ΓÇ╛\ 
+  /          \   |   (  |  (ΓÇ╛)  |
+ / __________ \  |_|\_\  \_____/ 
+
+
+     execution: local
+        script: /scripts/k6-buy.js
+        output: -
+
+     scenarios: (100.00%) 1 scenario, 300 max VUs, 30m30s max duration (incl. graceful stop):
+              * buy: 100000 iterations shared among 300 VUs (maxDuration: 30m0s, gracefulStop: 30s)
+
+
+running (00m00.9s), 300/300 VUs, 1111 complete and 0 interrupted iterations
+buy    [   1% ] 300 VUs  00m00.9s/30m0s  001111/100000 shared iters
+
+running (00m01.9s), 300/300 VUs, 3212 complete and 0 interrupted iterations
+buy    [   3% ] 300 VUs  00m01.9s/30m0s  003212/100000 shared iters
+
+running (00m02.9s), 300/300 VUs, 5493 complete and 0 interrupted iterations
+buy    [   5% ] 300 VUs  00m02.9s/30m0s  005493/100000 shared iters
+
+running (00m03.9s), 300/300 VUs, 7646 complete and 0 interrupted iterations
+buy    [   8% ] 300 VUs  00m03.9s/30m0s  007646/100000 shared iters
+
+running (00m04.9s), 300/300 VUs, 9820 complete and 0 interrupted iterations
+buy    [  10% ] 300 VUs  00m04.9s/30m0s  009820/100000 shared iters
+
+running (00m05.9s), 300/300 VUs, 11858 complete and 0 interrupted iterations
+buy    [  12% ] 300 VUs  00m05.9s/30m0s  011858/100000 shared iters
+
+running (00m06.9s), 300/300 VUs, 21598 complete and 0 interrupted iterations
+buy    [  22% ] 300 VUs  00m06.9s/30m0s  021598/100000 shared iters
+
+running (00m07.9s), 300/300 VUs, 33353 complete and 0 interrupted iterations
+buy    [  33% ] 300 VUs  00m07.9s/30m0s  033353/100000 shared iters
+
+running (00m08.9s), 300/300 VUs, 45123 complete and 0 interrupted iterations
+buy    [  45% ] 300 VUs  00m08.9s/30m0s  045123/100000 shared iters
+
+running (00m09.9s), 300/300 VUs, 56898 complete and 0 interrupted iterations
+buy    [  57% ] 300 VUs  00m09.9s/30m0s  056898/100000 shared iters
+
+running (00m10.9s), 300/300 VUs, 68902 complete and 0 interrupted iterations
+buy    [  69% ] 300 VUs  00m10.9s/30m0s  068902/100000 shared iters
+
+running (00m11.9s), 300/300 VUs, 80748 complete and 0 interrupted iterations
+buy    [  81% ] 300 VUs  00m11.9s/30m0s  080748/100000 shared iters
+
+running (00m12.9s), 300/300 VUs, 93047 complete and 0 interrupted iterations
+buy    [  93% ] 300 VUs  00m12.9s/30m0s  093047/100000 shared iters
+
+
+  Γûê TOTAL RESULTS 
+
+    CUSTOM
+    r_already......................: 980    72.762216/s
+    r_confirmed....................: 10000  742.471595/s
+    r_payment_failed...............: 2578   191.409177/s
+    r_sold_out.....................: 96442  7160.544556/s
+
+    HTTP
+    http_req_duration..............: avg=36.05ms min=926.46┬╡s med=19.49ms max=577.14ms p(90)=89.77ms p(95)=143.97ms
+      { expected_response:true }...: avg=36.05ms min=926.46┬╡s med=19.49ms max=577.14ms p(90)=89.77ms p(95)=143.97ms
+    http_req_failed................: 0.00%  0 out of 110000
+    http_reqs......................: 110000 8167.187545/s
+
+    EXECUTION
+    iteration_duration.............: avg=40.34ms min=1.05ms   med=21.28ms max=649.55ms p(90)=101.4ms p(95)=150.95ms
+    iterations.....................: 100000 7424.71595/s
+    vus............................: 300    min=300         max=300
+    vus_max........................: 300    min=300         max=300
+
+    NETWORK
+    data_received..................: 19 MB  1.4 MB/s
+    data_sent......................: 26 MB  1.9 MB/s
+
+
+
+
+running (00m13.5s), 000/300 VUs, 100000 complete and 0 interrupted iterations
+buy  Γ£ô [ 100% ] 300 VUs  00m13.5s/30m0s  100000/100000 shared iters
