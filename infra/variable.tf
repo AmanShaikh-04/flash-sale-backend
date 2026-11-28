@@ -20,7 +20,7 @@ variable "kubernetes_version" {
 
 variable "node_instance_type" {
   type    = string
-  default = "c5.large" # 2 vCPUs
+  default = "c7i-flex.large" # free-tier eligible, 2 vCPUs, 4 GB
 }
 
 variable "app_node_count" {
