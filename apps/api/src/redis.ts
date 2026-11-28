@@ -18,7 +18,7 @@ redis.defineCommand('reserve', { numberOfKeys: 3, lua: RESERVE_LUA });
 export type ReserveResult = 'RESERVED' | 'ALREADY' | 'SOLD_OUT';
 
 export async function reserve(idempotencyKey: string): Promise<ReserveResult> {
-  const reservationTtlMs = 60_000; // reservation lives 60s
+  const reservationTtlMs = Number(process.env.RESERVATION_TTL_MS ?? 60_000); // default: reservation lives 60s
   const idemTtlSec = 3600;         // remember the key for 1 hour
   return (redis as any).reserve(
     'stock',
