@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { redis } from './redis';
 
 // Move "head" (highest admitted ticket) forward based on elapsed time. Never passes "tail".
@@ -38,17 +39,52 @@ redis.defineCommand('wrAdvance', { numberOfKeys: 3, lua: ADVANCE_LUA });
 redis.defineCommand('wrJoin', { numberOfKeys: 3, lua: JOIN_LUA });
 
 const RATE = Number(process.env.ADMIT_RATE ?? 500); // users admitted per second
+const SECRET = process.env.WR_SECRET ?? 'dev-secret-change-me'; // set a real one outside local testing
 export const waitingRoomOn = process.env.WAITING_ROOM === 'on';
 
-export async function join(): Promise<number> {
-  return (redis as any).wrJoin('wr:head', 'wr:tail', 'wr:last');
+function sign(ticket: number): string {
+  return createHmac('sha256', SECRET).update(String(ticket)).digest('hex').slice(0, 32);
+}
+
+export function makeToken(ticket: number): string {
+  return `${ticket}.${sign(ticket)}`;
+}
+
+// Returns the ticket number if the token is genuine, otherwise null.
+export function parseToken(token: unknown): number | null {
+  if (typeof token !== 'string') return null;
+  const [t, sig] = token.split('.');
+  const ticket = Number(t);
+  if (!Number.isInteger(ticket) || ticket < 1 || !sig) return null;
+  const a = Buffer.from(sig);
+  const b = Buffer.from(sign(ticket));
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  return ticket;
+}
+
+export async function join(): Promise<string> {
+  const ticket: number = await (redis as any).wrJoin('wr:head', 'wr:tail', 'wr:last');
+  return makeToken(ticket);
 }
 
 export async function advance(): Promise<number> {
   return (redis as any).wrAdvance('wr:head', 'wr:tail', 'wr:last', RATE);
 }
 
-export async function isAdmitted(ticket: number): Promise<boolean> {
-  if (!Number.isInteger(ticket) || ticket < 1) return false;
+// For the status endpoint: genuine token and its turn has come.
+export async function isAdmitted(token: unknown): Promise<boolean> {
+  const ticket = parseToken(token);
+  if (ticket === null) return false;
   return ticket <= (await advance());
+}
+
+// For /buy: admitted, and the ticket is used by one idempotency key only.
+// A retry with the same key is fine. A different key on the same ticket is refused.
+export async function admit(token: unknown, idempotencyKey: string): Promise<boolean> {
+  const ticket = parseToken(token);
+  if (ticket === null) return false;
+  if (ticket > (await advance())) return false;
+  const claimed = await redis.set(`wr:used:${ticket}`, idempotencyKey, 'EX', 3600, 'NX');
+  if (claimed === 'OK') return true;
+  return (await redis.get(`wr:used:${ticket}`)) === idempotencyKey;
 }
