@@ -12,6 +12,11 @@ config:
   sqsEndpoint: ""
   sqsQueueUrl: ""         # AWS only: URL of the Terraform-created orders queue
 
+# Waiting room (virtual queue) in front of /buy. Off by default.
+waitingRoom:
+    enabled: false
+    admitRate: 500          # users admitted per second
+
 api:
   image: ghcr.io/amanshaikh-04/flash-sale-api
   replicas: 2             # ignored when hpa.enabled is true
