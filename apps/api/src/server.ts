@@ -2,32 +2,32 @@ import Fastify from 'fastify';
 import { redis, reserve, release, confirm } from './redis';
 import { fakePayment } from './payment';
 import { createSqsQueue } from '@flash/shared';
-import { waitingRoomOn, join, isAdmitted } from './waitingroom';
+import { waitingRoomOn, join, isAdmitted, admit } from './waitingroom';
 
 const queuePromise = createSqsQueue();
 
 const app = Fastify();
 
-// Waiting room: take a ticket, then poll until admitted.
-app.post('/queue/join', async () => ({ ticket: await join() }));
+// Waiting room: take a ticket (a signed token), then poll until admitted.
+app.post('/queue/join', async () => ({ token: await join() }));
 
 app.get('/queue/status', async (req) => {
-  const { ticket } = req.query as { ticket?: string };
-  return { admitted: await isAdmitted(Number(ticket)) };
+  const { token } = req.query as { token?: string };
+  return { admitted: await isAdmitted(token) };
 });
 
 app.post('/buy', async (req, reply) => {
-  const { userId, idempotencyKey, ticket } = (req.body ?? {}) as {
+  const { userId, idempotencyKey, token } = (req.body ?? {}) as {
     userId?: string;
     idempotencyKey?: string;
-    ticket?: number;
+    token?: string;
   };
   if (!userId || !idempotencyKey) {
     return reply.code(400).send({ error: 'userId and idempotencyKey required' });
   }
 
   // Gate: only admitted tickets may buy (skipped when WAITING_ROOM is not "on").
-  if (waitingRoomOn && !(await isAdmitted(Number(ticket)))) {
+  if (waitingRoomOn && !(await admit(token, idempotencyKey))) {
     return reply.code(403).send({ status: 'not_admitted' });
   }
 

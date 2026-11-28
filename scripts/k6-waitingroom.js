@@ -36,7 +36,7 @@ const headers = { 'Content-Type': 'application/json' };
 function buy(userId, key, ticket) {
   const res = http.post(
     `${BASE}/buy`,
-    JSON.stringify({ userId, idempotencyKey: key, ticket }),
+    JSON.stringify({ userId, idempotencyKey: key, token: ticket }),
     { headers, tags: { name: 'buy' } },
   );
   let status = 'unknown';
@@ -53,13 +53,13 @@ export default function () {
   // 1. Take a ticket.
   const j = http.post(`${BASE}/queue/join`, null, { tags: { name: 'join' } });
   if (j.status !== 200) return;
-  const ticket = j.json('ticket');
+  const ticket = j.json('token');
 
   // 2. Poll until admitted (gives up after about 5 minutes).
   const t0 = Date.now();
   let admitted = false;
   for (let p = 0; p < 600 && !admitted; p++) {
-    const s = http.get(`${BASE}/queue/status?ticket=${ticket}`, { tags: { name: 'status' } });
+    const s = http.get(`${BASE}/queue/status?token=${ticket}`, { tags: { name: 'status' } });
     admitted = s.status === 200 && s.json('admitted') === true;
     if (!admitted) sleep(POLL_SEC);
   }
