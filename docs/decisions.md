@@ -1,6 +1,6 @@
 # Decisions
 
-Last updated: 28 Nov 2026
+Last updated: 29 Nov 2026
 
 ## Status
 - Phase 0: done (applied EC2 vCPU quota is 8).
@@ -8,7 +8,7 @@ Last updated: 28 Nov 2026
 - Phase 2: **done**. (Dockerfiles, GitHub Actions, GHCR).
 - Phase 3: **done**. Helm chart on kind, HPA 2 to 6 pods under load, Argo CD GitOps (see "Phase 3 results").
 - Phase 4: **done**. Terraform, EKS, RDS, SQS, ECR and an ALB on AWS. 100,000 requests, exactly 10,000 confirmed orders, 0 failed requests, then everything destroyed (see "Phase 4 results" and "Phase 4 lessons").
-- Next: Phase 5 (edge, security and payments).
+- Phase 5: **in progress**. Done locally: waiting room (signed tickets), pooler decision (skipped, measured), simulated Razorpay webhook payments. Still to do (one AWS session): WAF, Secrets Manager, API Gateway, CloudFront / Route 53 / ACM, and the waiting room on AWS (see "Phase 5 results").
 
 ## Project
 - **Goal:** prove the flash-sale backend handles 1M requests with no overselling.
@@ -78,6 +78,20 @@ Last updated: 28 Nov 2026
 | Helm on AWS | `values-aws.yaml` (ECR images, `nodeSelector role=app`, Ingress on, Postgres and ElasticMQ off, `hpa.maxReplicas` 8). The image tag and database URL are passed with `--set image.tag` and `--set-string config.databaseUrl` | Secrets stay out of git. The chart gained a ServiceAccount, a `nodeSelector` option and an Ingress template |
 | Scripts on AWS | `seed.ts` and `verify.ts` run inside the cluster with `kubectl exec deploy/worker -- env REDIS_URL=redis://redis:6379 SQS_BASE=https://sqs.ap-south-1.amazonaws.com/474874559122 STOCK=<n> node --import tsx /app/scripts/<name>.ts` | Redis and RDS are private. The worker pod already has the database URL and the SQS permissions |
 | k6 on AWS | `deploy/k6/k6-job.yaml` with placeholders (`__BASE_URL__`, `__TOTAL__`, `__VUS__`, `__RUN__`), the script in ConfigMap `k6-script`, running on the `loadgen` node against the ALB | Traffic leaves through the NAT gateway and comes back in at the ALB, which is the real public path (the data cost is a fraction of a cent) |
+| Waiting room (design) | Own build on Redis: `wr:tail` (last ticket), `wr:head` (highest admitted ticket), `wr:last` (time of the last advance). A ticket may call `/buy` only if ticket <= head | Free, and a better design showcase than a paid product |
+| Waiting room (head advance) | Lazy, in one Lua script (`advance`): head moves by `elapsed x ADMIT_RATE`, never past tail. Time comes from Redis `TIME` inside the script | No background loop or leader election, and pods with different clocks agree |
+| Waiting room (idle time) | The `join` Lua script resets `wr:last` when the line is empty (head >= tail) | Without it idle time is banked and a burst of users is admitted all at once. Tested in Redis 29 Nov |
+| Waiting room (tickets) | Token `ticket.signature`: HMAC-SHA256 of the ticket with `WR_SECRET`, first 32 hex characters, checked with `timingSafeEqual`. One ticket serves one idempotency key (`SET wr:used:<ticket> <key> NX`, 1 h). A retry with the same key is fine | A bare number could be forged (`ticket: 1`), and one admitted ticket could otherwise buy many times with new keys |
+| Waiting room (policy) | After a failed payment the user must rejoin the line | Follows from one ticket per key. It is the fair choice for a flash sale |
+| Waiting room (switch) | `/buy` checks the ticket only when `WAITING_ROOM=on`. `ADMIT_RATE` is users per second (default 500). Helm: `waitingRoom.enabled` (default false), `waitingRoom.admitRate` | CI and the old k6 script stay valid when it is off |
+| Request counting | Only `/buy` calls count toward the "requests" headline. `join` and `status` calls are reported separately (k6 tags `name:join`, `name:status`, `name:buy`) | Polling traffic would otherwise inflate the number |
+| Connection pooler | **Skipped** (no PgBouncer, no RDS Proxy). The app-side pool (`max: 10` in the worker) is the fallback and is already in place | Measured 29 Nov: the worker used 1 connection of 100. Only the worker touches Postgres and it handles one message at a time. A pooler matters only if pods x 10 approaches `max_connections`. RDS Proxy price was never checked |
+| Payment mode | `PAYMENT_MODE=fake` (default, the old synchronous fake payment) or `webhook`. In webhook mode `/buy` reserves stock and returns 202 `payment_pending` with an `orderId`. Order creation is simulated (a real integration would call Razorpay Orders with `receipt` = idempotency key) | Real payments need a human at Checkout, so Razorpay can never be part of the 1M run |
+| Webhook handling | `POST /webhooks/razorpay` verifies `X-Razorpay-Signature` (HMAC-SHA256 of the **raw** body, secret `RAZORPAY_WEBHOOK_SECRET`). Only `payment.captured` confirms an order. `payment.failed` is ignored | Razorpay docs: `payment.failed` can be followed by `payment.captured` (for example a UPI retry), so stock is freed by the reaper when the reservation expires, never on a failure event |
+| Webhook idempotency | Duplicate events are harmless because `confirm()` can succeed only once. If `confirm()` fails and the key is not `CONFIRMED`, the handler logs "PAID BUT RESERVATION LOST, refund needed" and returns 200 | Razorpay can deliver the same event more than once. A 2xx stops endless retries |
+| Reservation TTL | `RESERVATION_TTL_MS` (default 60000) | A person paying needs longer than 60 s. Webhook mode tests used 600000 |
+| Raw body for webhooks | The webhook route is its own Fastify plugin with its own `application/json` parser (`parseAs: 'string'`) | The signature covers the exact bytes sent. The parser applies only inside that plugin |
+| Lint scope | k6 scripts are excluded from Biome in `biome.json` (`!scripts/k6-buy.js`, `!scripts/k6-waitingroom.js`) | Biome lints `.js` as a script and rejects the `import` lines. Add each new k6 script to the list |
 
 ## `/buy` behaviour
 | Response | HTTP | Meaning |
@@ -88,8 +102,18 @@ Last updated: 28 Nov 2026
 | `payment_failed` | 402 | Stock returned to Redis |
 | `reservation_expired` | 410 | Reservation lapsed before payment finished |
 | (bad input) | 400 | `userId` or `idempotencyKey` missing |
+| `not_admitted` | 403 | Waiting room is on and the token is missing, forged, not yet admitted, or already used with another key |
+| `payment_pending` | 202 | Webhook mode only: stock reserved, `orderId` returned, a signed webhook confirms later |
 
 Note: only keys that reserved stock are remembered. A `sold_out` key is not, so its retry also gets `sold_out`. This is correct and cannot cause overselling.
+
+## Other endpoints
+| Endpoint | Purpose |
+|---|---|
+| `POST /queue/join` | Waiting room: returns `{ token }` (a signed ticket) |
+| `GET /queue/status?token=...` | Waiting room: returns `{ admitted: true/false }` |
+| `POST /webhooks/razorpay` | Payment webhook (signed). Replies 400 on a bad signature, 200 otherwise |
+| `GET /stock`, `/healthz`, `/readyz` | Stock level and Kubernetes probes |
 
 ## Success metric
 - Starting stock **N = 10,000**.
@@ -263,6 +287,42 @@ Remove-Item Env:STOCK
 - CI should push to ECR (GitHub OIDC), or ECR should live outside the destroy cycle.
 - Argo CD on EKS is not set up.
 - Set a daily budget alert. Delete the state bucket at the very end (Phase 8).
+
+## Phase 5 results (local, one laptop, 28-29 Nov 2026, $0)
+
+### Item 1: waiting room
+- **Design and decisions:** see the "Waiting room" rows in the table above.
+- **Correctness (stock 1,000, 5,000 users, 200 VUs, `ADMIT_RATE` 500, after signed tickets):** 0% failed requests. Calls: 5,000 `join`, 9,750 `status`, 5,500 `buy`. 1,000 confirmed, all 7 `verify.ts` checks passed. Wait about 0.5 s (one poll interval), because users arrived more slowly than 500/s, so the gate did not hold anyone back in this run.
+- **Attacks (all refused):** a bare `ticket: 1` gave 403. A made-up token gave 403. The same ticket used with a second idempotency key gave 403 (the first key got 402, a normal fake payment failure).
+- **Not yet run:** a load test where the gate actually throttles (for example `ADMIT_RATE` 100 with 200 VUs should take about 30 s for 3,000 users and show waits of about 2 s), and any run on AWS.
+
+### Item 2: connection pooler (measured, then skipped)
+- 25 one-second samples of `pg_stat_activity` during a run: the worker held 1 connection (idle between inserts, occasionally active). The constant `active 1` is the watcher query itself. `max_connections` was 100 (local Postgres).
+- On RDS run `show max_connections;` during the AWS session if you want to double-check (not done).
+
+### Item 4: Razorpay (simulated webhooks)
+- **Facts from Razorpay docs (read 29 Nov 2026):** test mode needs no KYC and uses `rzp_test_` keys. Webhooks carry `X-Razorpay-Signature`, an HMAC-SHA256 of the raw body. The same event can arrive more than once (the docs suggest the `x-razorpay-event-id` header for de-duplication, which we do not need because the handler is idempotent). Reply 2xx within 5 seconds. `payment.failed` can be followed by `payment.captured`. Retries run for 24 hours in live mode. The event shape is `event` plus `payload.payment.entity.{id, order_id, status}`.
+- **Test (stock 10, `PAYMENT_MODE=webhook`, `RESERVATION_TTL_MS` 600000):** `/buy` gave 202 `payment_pending` and stock went 10 to 9. A good signed webhook gave `confirmed:true`. The same webhook again gave `confirmed:false` (harmless). A wrong signature gave 400. A tampered body with the old signature gave 400. The database held exactly 1 order.
+- **Not run:** `payment.failed` ignored, unknown order id, and a payment arriving after the reservation expired (should log "refund needed").
+- **Known limits:** a repeated `/buy` with the same key while payment is pending returns `already` without the `orderId`. A crash between `confirm()` and the queue publish still loses the order (the Phase 3 gap, same in this path).
+
+### Phase 5 lessons
+- **Time:** read the time inside Redis (`TIME`) in Lua, not in the app. Pods have slightly different clocks.
+- **Idle time:** a rate-based gate must reset its clock when the line is empty, in the same script that hands out tickets.
+- **Public repo:** default secrets in code are public. `WR_SECRET` and `RAZORPAY_WEBHOOK_SECRET` must come from a Secret on AWS, never the defaults.
+- **Load generator limits:** 500 VUs opening connections at once to the Windows host gave 12.38% "connection refused" (2,032 of 16,406 requests). Iterations whose `join` failed were dropped, yet `verify.ts` still passed. 200 VUs gave 0%. Re-check on AWS, where k6 runs inside the cluster.
+- **CI lint:** Biome parses k6 `.js` files as scripts and fails on `import`. Add each k6 script to the exclusions in `biome.json`. `npm run typecheck` and `npm run lint` before every push.
+- **Helm values:** a block pasted with leading spaces becomes a child of the block above it. Symptom: `nil pointer evaluating interface {}.enabled`. Check with `helm lint` and with `helm template ... | Select-String`, both with and without `--set`.
+- **Signed requests from PowerShell:** use `curl.exe --data-binary "@file"` (not `-d`, which strips newlines) and write the body with `Set-Content -NoNewline -Encoding ascii`, so the signed text and the sent text are identical.
+- **Counting connections:** a `pg_stat_activity` query counts its own session.
+- **Branch hygiene:** one branch per step, merge, delete the branch, then `git fetch -p`. Squash merges need `git branch -D`.
+
+### Carried forward after Phase 5 (local part)
+- Helm chart does not pass `WR_SECRET` yet. Do this before the AWS waiting-room test.
+- Waiting room on AWS and a throttling load test are still to run.
+- Each `/buy` with the gate on makes an extra Redis call (`advance`). Measure it at scale in Phase 7.
+- Items 3, 5, 6, 7 and 8 need one short AWS session. Plan it (steps, cost per item, hard stop) before applying.
+- The Phase 4 list above still stands (publish gap, `verify.ts` polling, HPA minimum replicas, worker throughput, add-on scripting, ECR cycle).
 
 ## Documentation rules
 Record: decisions with the reason, measured numbers with the date and environment, gotchas as symptom plus fix, and open items.
