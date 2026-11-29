@@ -1,6 +1,6 @@
 # Flash-Sale Backend: Project Overview
 
-Last updated: 28 Nov 2026
+Last updated: 29 Nov 2026
 
 ## Progress
 - Phase 0 (prep): done. The applied EC2 vCPU quota is 8 (the request for 32 was denied twice).
@@ -8,7 +8,7 @@ Last updated: 28 Nov 2026
 - Phase 2 (containers and CI/CD): **done**. Dockerfile, GitHub Actions (check, smoke, publish), images on GHCR.
 - Phase 3 (local Kubernetes): **done**. Helm chart on kind, HPA scaled the api from 2 to 6 pods under load, Argo CD deploys from `main`, `verify.ts` passed on the cluster.
 - Phase 4 (Terraform and the AWS smoke test): **done**. EKS, RDS, SQS, ECR and an ALB built with Terraform plus two Helm add-ons. k6 on its own node: 100,000 requests, 0 failed, exactly 10,000 confirmed orders, no duplicates. Everything destroyed afterwards. Measured cost about $0.48/hour. See `docs/decisions.md` (Phase 4 results and lessons) and `docs/aws-runbook.md`.
-- Next: Phase 5 (edge, security and payments). Full plan in `docs/flash-sale-roadmap.md`.
+- Phase 5 (edge, security and payments): **in progress**. Done locally: waiting room with signed tickets, connection pooler measured and skipped, simulated Razorpay webhook payments. Still to do: one short AWS session for WAF, Secrets Manager, API Gateway, CloudFront / Route 53 / ACM and the waiting room on AWS. See `docs/decisions.md` (Phase 5 results) and `docs/flash-sale-roadmap.md`.
 
 ## 1. Goal
 
@@ -38,6 +38,9 @@ Prove that a flash-sale backend (ticket / sneaker drop) can handle **1 million r
 | **Own waiting room on Redis** | Cloudflare Waiting Room needs the Business plan ($200/month) and CrowdHandler Starter is $190/month. A custom queue is free and a better design showcase |
 | **Run Redis in the cluster** | Free hosted Redis tiers are too small for the load test (see section 5) |
 | **Fake payment service for now** | 50-150 ms delay, about 80% success. Razorpay test mode is a later KEEP item |
+| **Waiting room with signed tickets** | A bare ticket number could be forged, and one ticket could buy repeatedly. A signed token tied to one idempotency key closes both holes |
+| **No connection pooler** | Measured on 29 Nov: the worker uses 1 of 100 Postgres connections. The app-side pool is enough |
+| **Simulated Razorpay webhooks** | Real payments need a human at Checkout, so they cannot be in the 1M run. The webhook flow (signature check, idempotent confirm) is built and tested locally with self-signed events |
 | **Local Compose runs infra only** | Redis, Postgres and ElasticMQ in Compose. API and worker run on the host until Phase 2 |
 | **Fixed node groups, `c7i-flex.large`** | The Free plan rejects `c5.large`. Flex nodes are free-tier eligible, 2 vCPU and 4 GB. Karpenter was not needed |
 | **Separate tainted `loadgen` node for k6** | The load generator runs inside AWS and never competes with the app |
@@ -58,7 +61,7 @@ CORE = the test fails or means nothing without it. KEEP = build it, but skip it 
 
 ### Edge and traffic
 - CORE: ALB
-- KEEP: Waiting room / virtual queue, built on Redis (fallback: plain rate limit)
+- KEEP: Waiting room / virtual queue, built on Redis (fallback: plain rate limit) *(built and tested locally)*
 - KEEP: WAF (allowlist the load generator during the test)
 - KEEP: API Gateway (fallback: rate limit in the app or ALB)
 - KEEP: CloudFront (fallback: test straight against the ALB)
@@ -67,7 +70,7 @@ CORE = the test fails or means nothing without it. KEEP = build it, but skip it 
 ### Data
 - CORE: Redis (atomic stock counter plus reservation TTL), run in-cluster *(built locally and on AWS)*
 - CORE: PostgreSQL / RDS (confirmed orders) *(built locally and on AWS)*
-- KEEP: PgBouncer / RDS Proxy (fallback: app-side pool)
+- KEEP: PgBouncer / RDS Proxy (fallback: app-side pool) *(skipped after measuring: 1 connection used)*
 - KEEP: OpenSearch (not on the buy path, fully skippable)
 - KEEP: S3 (not needed for the test, apart from the Terraform state bucket)
 
@@ -79,7 +82,7 @@ CORE = the test fails or means nothing without it. KEEP = build it, but skip it 
 
 ### Payments
 - CORE: Idempotency keys on `/buy` *(built locally)*
-- KEEP: Razorpay in test mode with webhooks (fallback: fake payment service that randomly succeeds or fails, **currently in use**)
+- KEEP: Razorpay in test mode with webhooks (fallback: fake payment service that randomly succeeds or fails, **currently in use**) *(simulated webhook mode built locally, off by default)*
 
 ### Delivery
 - CORE: CI/CD (GitHub Actions), ECR
@@ -191,7 +194,7 @@ The estimate of about $0.5/hour (without MSK and OpenSearch) was right. The stac
 2. **Containers and CI/CD:** Dockerfiles, GitHub Actions, GHCR. Cost: $0. **Done.**
 3. **Local Kubernetes:** Kubernetes, Helm and Argo CD on a local kind cluster. Cost: $0. **Done.**
 4. **AWS smoke test:** bring the stack up with Terraform for a couple of hours, run 50-100k requests, fix problems, then destroy. **Done** (28 Nov 2026).
-5. **Edge, security and payments:** add WAF, CloudFront, queue and payments as time allows.
+5. **Edge, security and payments:** add WAF, CloudFront, queue and payments as time allows. **In progress:** waiting room and simulated payment webhooks done locally, pooler skipped. AWS items still to do.
 6. **Observability:** Prometheus, Grafana, and the optional tracing, logging and alerting tools.
 7. **Final run:** bring the stack up again, run k6 at 1M requests, prove no overselling, capture dashboards, then `terraform destroy`.
 8. **Optional:** RabbitMQ experiment and write-up.
@@ -206,6 +209,7 @@ The estimate of about $0.5/hour (without MSK and OpenSearch) was right. The stac
 - Fix the carried-forward gaps first: crash between `confirm()` and `queue.publish()`, `verify.ts` polling, HPA minimum replicas, worker throughput.
 - Install each Helm add-on once (metrics-server, load balancer controller). Do not re-run `helm upgrade` on the controller.
 - Copy the CI-built images into ECR at the start of the session (a destroy deletes the repos).
+- Set `WR_SECRET` from a Secret before testing the waiting room on AWS. The code default is public (public repo).
 - **Teardown order:** `helm uninstall flash-sale`, wait until the ALB is gone, then `terraform destroy`. Then run the leftovers checks in `docs/aws-runbook.md` (cluster, instances, NAT gateways, load balancers, RDS, Elastic IPs, volumes). Delete the Terraform state bucket only at the very end.
 - Save the evidence before destroying: k6 output, `verify.ts` output, dashboards.
 
@@ -213,7 +217,7 @@ The estimate of about $0.5/hour (without MSK and OpenSearch) was right. The stac
 
 - Pricing for ACM, Route 53, CloudFront, S3, ECR, SQS, RDS Proxy and CloudWatch was not checked. These are usually small, but check before relying on that.
 - Measured in Phase 4: nodes, EKS, NAT, RDS and ALB in Mumbai (see section 6). WAF, CloudFront, MSK and OpenSearch costs are still estimates.
-- Whether Razorpay test mode is free was not confirmed.
+- Razorpay test mode: no KYC needed (docs read 29 Nov 2026) and no fees found, but the pages never state the price in words. It is not used for the 1M run.
 - How many nodes the 1M run needs is not decided. Phase 4 used 3 nodes (6 of the 8 allowed vCPUs).
 - Prices for the estimated items come from third-party summaries and may differ from the live pages.
 - AWS throughput so far: about 8,170 requests/s with 2 api pods (100k run, 10-second bursts). The HPA did not scale during the burst, and the api CPU was at 133% of its request. A 1M run will depend on pod count, Redis and DB limits, to be measured in Phase 7.

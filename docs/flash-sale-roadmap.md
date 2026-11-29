@@ -1,6 +1,6 @@
 # Flash-Sale Backend: Phased Roadmap
 
-Last updated: 28 Nov 2026
+Last updated: 29 Nov 2026
 
 **Goal:** prove the backend handles **1 million requests with no overselling**.
 **Rule of thumb:** finish each phase's exit criteria before starting the next. CORE items are mandatory. KEEP items are built if time allows, otherwise use the fallback.
@@ -16,7 +16,7 @@ Last updated: 28 Nov 2026
 | 2 | CI/CD and images | GitHub Actions | $0 | Every push builds and tests images | **Done** |
 | 3 | Kubernetes, local | kind | $0 | Helm, HPA and Argo CD working | **Done** |
 | 4 | Terraform + AWS smoke test | AWS (hours) | Low (measured about $0.48/hour) | 50-100k requests pass, then destroy | **Done** |
-| 5 | Edge, security, payments | AWS | Low | Full request path hardened | **Next** |
+| 5 | Edge, security, payments | Local + AWS | Low | Full request path hardened | **In progress** (items 1, 2, 4 done locally) |
 | 6 | Observability | Local + AWS | Low | Dashboards ready for evidence | Not started |
 | 7 | Dress rehearsal and pre-flight | AWS | Moderate | Final-run checklist all green | Not started |
 | 8 | Final run, evidence, teardown | AWS | About $50 | 1M requests, proof captured, all destroyed | Not started |
@@ -145,27 +145,38 @@ Run 3: 0% failed requests, about 4,170 requests/s, p95 about 161 ms, 2,556 faile
 
 ---
 
-## Phase 5: Edge, security and payments
+## Phase 5: Edge, security and payments (IN PROGRESS)
 
 **Objective:** add the production-style layers. Work through these in priority order and skip anything that fights back.
 
-| Order | Item | Fallback if skipped |
-|---|---|---|
-| 1 | **Waiting room / virtual queue** on Redis (best design showcase) | Plain rate limit |
-| 2 | **PgBouncer / RDS Proxy** (relevant to DB connection load) | App-side pool |
-| 3 | **WAF**, with the k6 generator allowlisted | None needed |
-| 4 | **Razorpay test mode** + webhooks (confirm test mode is free first) | Fake payment service (already built) |
-| 5 | **Secrets Manager** | Kubernetes secrets |
-| 6 | **API Gateway** rate limiting | App or ALB rate limit |
-| 7 | **CloudFront**, **Route 53**, **ACM** | Test straight against the ALB URL |
-| 8 | **Kafka / MSK** for events and analytics (needs the Paid plan) | SQS only |
-| 9 | OpenSearch, S3 | Skip entirely (not on the buy path) |
+| Order | Item | Status (29 Nov 2026) | Fallback if skipped |
+|---|---|---|---|
+| 1 | **Waiting room / virtual queue** on Redis (best design showcase) | **Built and tested locally** (signed tickets). Not yet tested on AWS | Plain rate limit |
+| 2 | **PgBouncer / RDS Proxy** | **Skipped on evidence**: the worker used 1 of 100 connections locally | App-side pool (already in place, `max: 10`) |
+| 3 | **WAF**, with the k6 generator allowlisted | To do (AWS) | None needed |
+| 4 | **Razorpay test mode** + webhooks | **Simulated webhook flow built and tested locally.** No real Razorpay account used | Fake payment service (stays the default) |
+| 5 | **Secrets Manager** | To do (AWS). Also needed for `WR_SECRET` | Kubernetes secrets |
+| 6 | **API Gateway** rate limiting | To do (AWS) | App or ALB rate limit |
+| 7 | **CloudFront**, **Route 53**, **ACM** | To do (AWS) | Test straight against the ALB URL |
+| 8 | **Kafka / MSK** for events and analytics (needs the Paid plan) | To do, last, short window | SQS only |
+| 9 | OpenSearch, S3 | Skip entirely (not on the buy path) | Skip |
 
-> Do Kafka/MSK last and only for a short window. It is the largest single hourly cost (about $0.61 of the roughly $1.05/hour total).
+> Do Kafka/MSK last and only for a short window. It is the largest single hourly cost (about $0.61 of the roughly $1.05/hour total, an estimate).
+
+**Done locally (28-29 Nov 2026, $0)**
+- [x] Waiting room: `POST /queue/join` (takes a ticket), `GET /queue/status` (admitted or not), gate on `/buy` (403 `not_admitted`). Off unless `WAITING_ROOM=on`. Helm: `waitingRoom.enabled`, `waitingRoom.admitRate`.
+- [x] Signed tickets (HMAC) and one ticket per idempotency key, so a ticket cannot be forged or reused for several purchases.
+- [x] `scripts/k6-waitingroom.js` (join, poll, buy), with separate request counts per call type.
+- [x] Pooler measured, then skipped (numbers in `docs/decisions.md`, "Phase 5 results").
+- [x] Simulated Razorpay webhook mode (`PAYMENT_MODE=webhook`): `/buy` returns 202 `payment_pending`, and a signed `payment.captured` webhook confirms the order.
+
+**Still to do**
+- [ ] Pass `WR_SECRET` into the Helm chart from a Secret. **Required before any AWS test with the waiting room on**: the code default is in the public repo, so anyone could forge tickets.
+- [ ] Waiting room on AWS: run k6 through the ALB with a realistic `ADMIT_RATE`, then `verify.ts`.
+- [ ] Items 3, 5, 6, 7 (and 8 only if time and credits allow) in one short AWS session. Plan the session and its cost before applying.
+- [ ] Record the skipped items and their fallbacks (item 2 done; items 8 and 9 if skipped).
 
 **Exit criteria:** the full request path works end to end with whichever KEEP items you chose, and the skipped ones are recorded with their fallbacks.
-
----
 
 ## Phase 6: Observability
 
@@ -200,6 +211,7 @@ Run 3: 0% failed requests, about 4,170 requests/s, p95 about 161 ms, 2,556 faile
   - [ ] Dashboards loaded, verification script tested
   - [ ] Destroy-and-check-leftovers steps written down
   - [ ] Credits still valid (expire 19 May 2027)
+  - [ ] `WR_SECRET` (and `RAZORPAY_WEBHOOK_SECRET` if webhook mode is used) come from a Secret, not the repo defaults
 - [ ] Destroy after rehearsal if the final run is not happening the same day
 
 **Exit criteria:** rehearsal passes with no overselling, with headroom, and the checklist is fully ticked.
@@ -271,7 +283,7 @@ The project is done when a 1M-request k6 run from inside AWS produces **exactly 
 
 - Pricing for ACM, Route 53, CloudFront, S3, ECR, SQS, RDS Proxy and CloudWatch has not been checked.
 - Measured in Phase 4 (from the bill): EKS $0.10/hour, `c7i-flex.large` about $0.085/hour per node, NAT gateway plus disks about $0.064/hour, RDS about $0.025/hour, ALB about $0.024/hour, public IPv4 addresses and KMS about $0.016/hour. Total about $0.48/hour. WAF, CloudFront, MSK and OpenSearch costs are still estimates.
-- Whether Razorpay test mode is free has not been confirmed.
+- Razorpay test mode: no KYC is needed (Razorpay docs, read 29 Nov 2026), and no fees were found, but the pages read never state the price in words. Test mode is not used for the 1M run either way (real payments need a human to finish Checkout).
 - The node count for the 1M run is not decided. Phase 4 used 2 app nodes + 1 loadgen node (6 of the 8 allowed vCPUs).
 - Local and AWS throughput so far: about 4,170 requests/s (laptop), about 8,170 requests/s (2 api pods on EKS, 100k run). Both are well short of any 1M claim. At the measured AWS rate, 1M requests would take about 2 minutes if the rate holds, which is untested. Api CPU (133% of request) and Redis are the likely limits.
 - A daily AWS budget alert ($5/day) is recommended but not confirmed as set. The $50 monthly alert exists.
