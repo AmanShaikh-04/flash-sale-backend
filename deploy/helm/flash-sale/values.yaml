@@ -10,7 +10,8 @@ config:
   redisUrl: ""
   databaseUrl: ""
   sqsEndpoint: ""
-  sqsQueueUrl: ""         # AWS only: URL of the Terraform-created orders queue
+  sqsQueueUrl: ""  
+  wrSecret: ""            # waiting room signing secret. Pass with --set-string, never commit it       # AWS only: URL of the Terraform-created orders queue
 
 # Waiting room (virtual queue) in front of /buy. Off by default.
 waitingRoom:
