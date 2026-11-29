@@ -43,6 +43,11 @@ spec:
               value: "on"
             - name: ADMIT_RATE
               value: {{ .Values.waitingRoom.admitRate | quote }}
+            - name: WR_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: flash-sale-db
+                  key: WR_SECRET
             {{- end }}
           readinessProbe:
             httpGet:
