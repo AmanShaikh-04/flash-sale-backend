@@ -99,3 +99,4 @@ nodeSelector: {}
 # AWS: creates an internet-facing ALB through the AWS Load Balancer Controller.
 ingress:
   enabled: false
+  wafAclArn: ""           # WAF web ACL ARN (Terraform output waf_acl_arn). Empty = no WAF
